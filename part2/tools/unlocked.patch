@@ -1,0 +1,75 @@
+--- a/part2/app/queue.py
++++ b/part2/app/queue.py
+@@ -1,9 +1,6 @@
+-"""File-backed FIFO coordinated by a lock on a stable inode."""
+-import fcntl
+-import os
+-import tempfile
+-from contextlib import contextmanager, suppress
++"""Deliberately unlocked baseline for the assignment's race demonstration."""
+ from pathlib import Path
++from time import sleep
+ 
+ 
+ def validate(name: str) -> str:
+@@ -16,43 +13,26 @@
+     return stripped
+ 
+ 
+-@contextmanager
+-def locked(path: Path):
+-    with path.with_suffix(".lock").open("a") as lock:
+-        fcntl.flock(lock, fcntl.LOCK_EX)
+-        yield
+-
+-
+-def join(path: str | Path, name: str) -> int:
++def join(path, name):
+     name = validate(name)
+     path = Path(path)
+-    with locked(path), path.open("a+", encoding="utf-8") as queue:
+-        queue.seek(0)
+-        ticket = sum(1 for _ in queue) + 1
++    try:
++        existing = path.read_text(encoding="utf-8").splitlines()
++    except FileNotFoundError:
++        existing = []
++    sleep(0.02)
++    with path.open("a", encoding="utf-8") as queue:
+         queue.write(f"{name}\n")
+-        return ticket
++    return len(existing) + 1
+ 
+ 
+-def take(path: str | Path) -> str:
++def take(path):
+     path = Path(path)
+-    with locked(path):
+-        try:
+-            with path.open(encoding="utf-8") as queue:
+-                first = queue.readline()
+-                remaining = queue.read()
+-        except FileNotFoundError as error:
+-            raise LookupError("empty") from error
+-        if not first:
+-            raise LookupError("empty")
+-        with tempfile.NamedTemporaryFile(
+-            mode="w", encoding="utf-8", dir=path.parent, delete=False
+-        ) as replacement:
+-            temp_path = Path(replacement.name)
+-            try:
+-                replacement.write(remaining)
+-                replacement.close()
+-                os.replace(temp_path, path)
+-            finally:
+-                with suppress(FileNotFoundError):
+-                    temp_path.unlink()
+-        return first.rstrip("\n")
++    try:
++        names = path.read_text(encoding="utf-8").splitlines()
++    except FileNotFoundError as error:
++        raise LookupError("empty") from error
++    if not names:
++        raise LookupError("empty")
++    path.write_text("".join(f"{name}\n" for name in names[1:]), encoding="utf-8")
++    return names[0]
