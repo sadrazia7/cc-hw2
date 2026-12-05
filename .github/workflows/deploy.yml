@@ -1,0 +1,47 @@
+name: Deploy an existing release to Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Git tag to deploy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  pages:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shared-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify that the input is a real tag
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git show-ref --verify "refs/tags/$VERSION"
+          test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$(git rev-parse HEAD)"
+      - uses: actions/configure-pages@v5
+      - run: python part2/tools/render_site.py "$VERSION" published
+        env:
+          VERSION: ${{ inputs.tag }}
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: published
+      - uses: actions/deploy-pages@v4
+        id: deployment

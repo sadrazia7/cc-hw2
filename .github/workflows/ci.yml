@@ -1,0 +1,173 @@
+name: CI and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+# Serialize main releases while letting separate feature refs test independently.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hadolint/hadolint-action@v3.3.0
+        with:
+          dockerfile: part2/Dockerfile
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install ruff==0.11.13
+      - run: ruff check part2/app
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: part2
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: pytest
+
+  build:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compute stable release name
+        id: version
+        run: |
+          date=$(git show -s --format=%ct "$GITHUB_SHA")
+          printf 'version=v%s-%s\n' "$(date -u -d "@$date" +%Y.%m.%d.%H%M%S)" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Build once
+        run: docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t lab-queue:built part2
+      - run: docker save lab-queue:built | gzip > queue-image.tar.gz
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: queue-image
+          path: queue-image.tar.gz
+          retention-days: 7
+
+  push:
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      packages: write
+      contents: read
+    outputs:
+      released: ${{ steps.registry.outputs.released }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check that the release is still current
+        id: head
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          test -n "$head"
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.head.outputs.current == 'true'
+        with:
+          name: queue-image
+      - uses: docker/login-action@v3
+        if: steps.head.outputs.current == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image
+        id: registry
+        if: steps.head.outputs.current == 'true'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lab-queue"
+          old=$(docker manifest inspect "$image:$VERSION" 2>&1) && exists=yes || exists=no
+          if [[ "$exists" == yes ]]; then
+            docker pull "$image:$VERSION"
+            docker tag "$image:$VERSION" "$image:latest"
+          elif [[ "$old" == *"manifest unknown"* || "$old" == *"no such manifest"* ||
+                  "$old" == *"name unknown"* || "$old" == *"denied"* || "$old" == *"unauthorized"* ]]; then
+            published=$(git ls-remote --tags origin "refs/tags/$VERSION")
+            if [[ -n "$published" ]]; then
+              printf 'Cannot resolve already published image: %s\n' "$old" >&2
+              exit 1
+            fi
+            docker load -i queue-image.tar.gz
+            docker tag lab-queue:built "$image:$VERSION"
+            docker push "$image:$VERSION"
+            docker tag "$image:$VERSION" "$image:latest"
+          else
+            printf '%s\n' "$old" >&2
+            exit 1
+          fi
+          docker push "$image:latest"
+          echo 'released=true' >> "$GITHUB_OUTPUT"
+
+  tag:
+    runs-on: ubuntu-latest
+    needs: [build, push]
+    if: needs.push.outputs.released == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Create annotated release tag
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$GITHUB_SHA"
+            test "$(git cat-file -t "refs/tags/$VERSION")" = tag
+          else
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$VERSION" "$GITHUB_SHA" -m "Release $GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
+          fi
+
+  pages:
+    runs-on: ubuntu-latest
+    needs: [build, push, tag]
+    if: needs.push.outputs.released == 'true'
+    concurrency:
+      group: shared-pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/configure-pages@v5
+      - run: python part2/tools/render_site.py "$VERSION" published
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: published
+      - uses: actions/deploy-pages@v4
+        id: deployment
